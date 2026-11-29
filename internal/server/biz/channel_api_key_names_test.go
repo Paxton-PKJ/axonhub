@@ -842,21 +842,35 @@ func TestRequestService_CreateRequestExecution_ChannelAPIKeyFingerprint(t *testi
 	require.Equal(t, objects.CredentialFingerprint("sk-single-9999"), *execSingle.ChannelAPIKeyFingerprint)
 	require.Nil(t, execSingle.ChannelAPIKeyIndex)
 
-	// 3. Codex third-party channel
-	tpCh, err := client.Channel.Create().
-		SetName("codex-tp-fp").
-		SetType(channel.TypeCodex).
-		SetCredentials(objects.ChannelCredentials{APIKeys: []string{"sk-tp-5555"}}).
-		SetSupportedModels([]string{"gpt-5"}).
-		SetDefaultTestModel("gpt-5").
-		Save(baseCtx)
-	require.NoError(t, err)
-	ctxTP := contexts.EnsureContainer(baseCtx)
-	contexts.WithChannelAPIKey(ctxTP, "sk-tp-5555")
-	execTP, err := reqSvc.CreateRequestExecution(ctxTP, &Channel{Channel: tpCh}, "gpt-5", makeReq("gpt-5"), httpclient.Request{Body: []byte(`{}`)}, llm.APIFormatOpenAIChatCompletion, false)
-	require.NoError(t, err)
-	require.NotNil(t, execTP.ChannelAPIKeyFingerprint)
-	require.Equal(t, objects.CredentialFingerprint("sk-tp-5555"), *execTP.ChannelAPIKeyFingerprint)
+	// Third-party API-key mode must record the selected key even for providers
+	// that also support OAuth. Read the execution back to check the stored fields.
+	for _, tc := range []struct {
+		channelType channel.Type
+		model       string
+		format      llm.APIFormat
+	}{
+		{channel.TypeCodex, "gpt-5", llm.APIFormatOpenAIChatCompletion},
+		{channel.TypeClaudecode, "claude-sonnet-4", llm.APIFormatAnthropicMessage},
+	} {
+		t.Run(tc.channelType.String()+"-third-party", func(t *testing.T) {
+			const selected = "sk-tp-5555"
+			ch := client.Channel.Create().
+				SetName(tc.channelType.String() + "-tp-fp").
+				SetType(tc.channelType).
+				SetCredentials(objects.ChannelCredentials{APIKeys: []string{"sk-tp-1111", selected}}).
+				SetSupportedModels([]string{tc.model}).
+				SetDefaultTestModel(tc.model).
+				SaveX(baseCtx)
+			ctx := contexts.WithChannelAPIKey(baseCtx, selected)
+			execution, err := reqSvc.CreateRequestExecution(ctx, &Channel{Channel: ch}, tc.model, makeReq(tc.model),
+				httpclient.Request{Body: []byte(`{}`), APIFormat: string(tc.format)}, tc.format, false)
+			require.NoError(t, err)
+			stored := client.RequestExecution.GetX(baseCtx, execution.ID)
+			require.Equal(t, objects.CredentialFingerprint(selected), lo.FromPtr(stored.ChannelAPIKeyFingerprint))
+			require.Equal(t, 2, lo.FromPtr(stored.ChannelAPIKeyIndex))
+			require.Equal(t, "5555", lo.FromPtr(stored.ChannelAPIKeySuffix))
+		})
+	}
 
 	// 4. Vertex API key + Service account credentialRef
 	account := objects.GCPCredential{JSONData: `{"client_email":"sa@example.invalid","private_key_id":"kid","private_key":"pk"}`}

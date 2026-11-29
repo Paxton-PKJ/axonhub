@@ -62,6 +62,7 @@ type gqlRequestCache struct {
 	channels     map[int]cachedChannelEntry
 	inflight     map[int]*inflightChannelLoad
 	fingerprints map[channelFingerprintCacheKey]*cachedFingerprintIndex
+	buildIndex   func(*ent.Channel) channelFingerprintIndex
 }
 
 func newGQLRequestCache() *gqlRequestCache {
@@ -69,6 +70,7 @@ func newGQLRequestCache() *gqlRequestCache {
 		channels:     make(map[int]cachedChannelEntry),
 		inflight:     make(map[int]*inflightChannelLoad),
 		fingerprints: make(map[channelFingerprintCacheKey]*cachedFingerprintIndex),
+		buildIndex:   buildChannelFingerprintIndex,
 	}
 }
 
@@ -143,7 +145,7 @@ func (c *gqlRequestCache) getFingerprintIndex(ch *ent.Channel) channelFingerprin
 	c.mu.Unlock()
 
 	entry.once.Do(func() {
-		entry.idx = buildChannelFingerprintIndex(ch)
+		entry.idx = c.buildIndex(ch)
 	})
 
 	return entry.idx

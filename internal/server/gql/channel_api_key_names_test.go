@@ -551,6 +551,7 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 	seedExecution(chA.ID, objects.CredentialFingerprint("sk-a2-2222"), 2)
 	seedExecution(chA.ID, objects.CredentialFingerprint("sk-removed"), 2)
 	seedExecution(chB.ID, objects.CredentialFingerprint("sk-b2-4444"), 2)
+	seedExecution(chB.ID, objects.CredentialFingerprint("sk-b1-3333"), 1)
 	seedExecution(chB.ID, "", 1) // legacy row without fingerprint
 
 	sysSvc := biz.NewSystemService(biz.SystemServiceParams{
@@ -562,14 +563,14 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 		SystemService: sysSvc,
 	})
 
-	postGraphQL := func(query string, variables map[string]any) map[string]any {
+	postGraphQL := func(requestCtx context.Context, query string, variables map[string]any) map[string]any {
 		payload := map[string]any{"query": query}
 		if variables != nil {
 			payload["variables"] = variables
 		}
 		body, err := json.Marshal(payload)
 		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, "/admin/graphql", bytes.NewReader(body))
+		req := httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/admin/graphql", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		ctx := ent.NewContext(req.Context(), db)
 		ctx = contexts.WithUser(authz.NewUserContext(ctx, owner.ID), owner)
@@ -594,7 +595,7 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 	}
 
 	rec.reset()
-	_ = postGraphQL(requestListQueryWithChannelAPIKeyIndex, map[string]any{"first": 10})
+	_ = postGraphQL(t.Context(), requestListQueryWithChannelAPIKeyIndex, map[string]any{"first": 10})
 	queries := rec.snapshot()
 
 	var execSelects []string
@@ -630,9 +631,26 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 		require.Contains(t, q, "channel_api_key_fingerprint")
 		require.Contains(t, q, "channel_id")
 	}
-	// 5 executions across 2 distinct channels: cache collapses per-ID resolver reads to 2 (+ at most 1 Ent IN-batch eager load).
+	// 6 executions across 2 distinct channels: cache collapses per-ID resolver reads to 2 (+ at most 1 Ent IN-batch eager load).
 	require.Equal(t, 2, perIDChannelSelects)
 	require.LessOrEqual(t, totalChannelSelects, 3)
+
+	t.Run("builds one fingerprint index per channel per request", func(t *testing.T) {
+		for range 2 {
+			cache := newGQLRequestCache()
+			var mu sync.Mutex
+			builds := make(map[int]int)
+			cache.buildIndex = func(ch *ent.Channel) channelFingerprintIndex {
+				mu.Lock()
+				builds[ch.ID]++
+				mu.Unlock()
+				return buildChannelFingerprintIndex(ch)
+			}
+			ctx := context.WithValue(t.Context(), requestCacheContextKey{}, cache)
+			postGraphQL(ctx, requestListQueryWithChannelAPIKeyIndex, map[string]any{"first": 10})
+			require.Equal(t, map[int]int{chA.ID: 1, chB.ID: 1}, builds)
+		}
+	})
 
 	// Querying channelAPIKeyLabel WITHOUT selecting channel or channelID must still collect channel_id and resolve cleanly.
 	rec.reset()
@@ -657,7 +675,7 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 	    }
 	  }
 	`
-	resp := postGraphQL(standaloneQuery, map[string]any{"id": reqGUID})
+	resp := postGraphQL(t.Context(), standaloneQuery, map[string]any{"id": reqGUID})
 	dataMap := resp["data"].(map[string]any)
 	nodeMap := dataMap["node"].(map[string]any)
 	execConn := nodeMap["executions"].(map[string]any)
@@ -699,7 +717,7 @@ func TestChannelAPIKeyLabel_CollectFieldsAvoidsSelectStarAndCachesChannelsPerReq
 	    }
 	  }
 	`
-	_ = postGraphQL(channelIDOnlyQuery, map[string]any{"id": reqGUID})
+	_ = postGraphQL(t.Context(), channelIDOnlyQuery, map[string]any{"id": reqGUID})
 	channelIDOnlyQueries := rec.snapshot()
 	foundChannelIDOnly := false
 	for _, q := range channelIDOnlyQueries {
