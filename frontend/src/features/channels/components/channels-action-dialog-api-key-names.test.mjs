@@ -817,7 +817,7 @@ test('ChannelsActionDialog initializes once per open session from latest snapsho
 
   assert.equal(updateCalls.length, 1);
   assert.equal(updateCalls[0].expectedCredentialsVersion, 'ver-1');
-  assert.deepEqual(updateCalls[0].input.credentials.apiKeys, ['sk-v1-1111', 'sk-v1-2222']);
+  assert.equal(updateCalls[0].input.credentials, undefined);
   assert.deepEqual(updateCalls[0].apiKeyStateChanges, { disableKeys: ['sk-v1-1111'] });
 
   // Duplicating the same source carries names and keys but has no persisted credentials to toggle.
@@ -827,6 +827,15 @@ test('ChannelsActionDialog initializes once per open session from latest snapsho
   assert.deepEqual(formValues.credentials.apiKeyNames, source.credentials.apiKeyNames);
   assert.equal(duplicate.filter((n) => n.props?.children === 'channels.dialogs.fields.apiKey.unsaved').length, 2);
   assert.equal(duplicate.some((n) => ['channels.dialogs.fields.apiKey.disable', 'channels.dialogs.fields.apiKey.enable'].includes(n.props?.['aria-label'])), false);
+
+  currentProps = { open: true, onOpenChange() {}, currentRow: rowV2 };
+  tree = renderDialog();
+  formValues.name = 'Renamed without credential edits';
+  await collect(tree).find((n) => n.type === 'form').props.onSubmit();
+  assert.equal(updateCalls.length, 2);
+  assert.equal(updateCalls[1].input.name, 'Renamed without credential edits');
+  assert.equal(updateCalls[1].input.credentials, undefined);
+  assert.equal(updateCalls[1].expectedCredentialsVersion, undefined);
 
   effectSlots.forEach((slot) => slot?.cleanup?.());
 });

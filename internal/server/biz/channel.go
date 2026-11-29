@@ -1034,6 +1034,24 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 	if (stateChanges != nil || hasExpectedCredentialsVersion) && !canWriteChannelKeyState(ctx) {
 		return nil, xerrors.ForbiddenError("permission denied: requires write_channels scope")
 	}
+	needsAPIKeyLock := (input.Credentials != nil || stateChanges != nil || hasExpectedCredentialsVersion) && !inSerialChannelKeyTransaction(ctx)
+	apiKeyLockHeld := false
+	if needsAPIKeyLock {
+		if ent.TxFromContext(ctx) != nil {
+			if !svc.apiKeyOpsLock.TryLock() {
+				return nil, ErrChannelUpdatedConcurrently
+			}
+		} else {
+			svc.apiKeyOpsLock.Lock()
+		}
+		apiKeyLockHeld = true
+		defer func() {
+			if apiKeyLockHeld {
+				svc.apiKeyOpsLock.Unlock()
+			}
+		}()
+	}
+
 	// Snapshot the provider identity before normalizing Command Code settings.
 	// Settings-only updates need this snapshot to reject a concurrent type
 	// change that could otherwise leave a quota cookie on the wrong channel.
@@ -1244,18 +1262,6 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 		}
 	}
 
-	needsAPIKeyLock := input.Credentials != nil && stateChanges == nil && !hasExpectedCredentialsVersion && !inSerialChannelKeyTransaction(ctx)
-	apiKeyLockHeld := false
-	if needsAPIKeyLock {
-		svc.apiKeyOpsLock.Lock()
-		apiKeyLockHeld = true
-		defer func() {
-			if apiKeyLockHeld {
-				svc.apiKeyOpsLock.Unlock()
-			}
-		}()
-	}
-
 	var (
 		updated                 *ent.Channel
 		providerIdentityChanged bool
@@ -1320,7 +1326,7 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 				return fmt.Errorf("failed to load existing channel credentials: %w", err)
 			}
 			if hasExpectedCredentialsVersion &&
-				objects.ChannelCredentialsVersion(existing.Credentials, existing.DisabledAPIKeys) != expectedCredentialsVersion {
+				objects.ChannelCredentialsVersion(existing.Credentials) != expectedCredentialsVersion {
 				return ErrChannelUpdatedConcurrently
 			}
 			ts := existing.UpdatedAt
@@ -1370,6 +1376,13 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 				)
 				if err != nil {
 					return err
+				}
+				// A versioned edit may remove the last usable key while another key has
+				// been automatically disabled since the form opened.
+				if hasExpectedCredentialsVersion && input.Credentials != nil && channelSupportsAPIKeyNames(effectiveType, credentials) &&
+					len(existing.Credentials.GetEnabledCredentialRefs(existing.DisabledAPIKeys)) > 0 &&
+					len(credentials.GetEnabledCredentialRefs(applied.disabledKeys)) == 0 {
+					return ErrMustKeepOneEnabledAPIKey
 				}
 				if applied.changed {
 					mut.SetDisabledAPIKeys(applied.disabledKeys)

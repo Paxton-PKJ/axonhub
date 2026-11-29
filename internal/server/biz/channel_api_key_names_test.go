@@ -416,7 +416,7 @@ func TestChannelService_UpdateChannel_ExpectedCredentialsVersionAndConcurrentDis
 			DefaultTestModel: "gpt-4o",
 		})
 		require.NoError(t, err)
-		staleVersion := objects.ChannelCredentialsVersion(created.Credentials, created.DisabledAPIKeys)
+		staleVersion := objects.ChannelCredentialsVersion(created.Credentials)
 
 		// Another admin rotates sk-2 -> sk-3 before the rename saves.
 		rotated, err := svc.UpdateChannel(ctx, created.ID, &ent.UpdateChannelInput{
@@ -425,7 +425,7 @@ func TestChannelService_UpdateChannel_ExpectedCredentialsVersionAndConcurrentDis
 			},
 		})
 		require.NoError(t, err)
-		rotatedVersion := objects.ChannelCredentialsVersion(rotated.Credentials, rotated.DisabledAPIKeys)
+		rotatedVersion := objects.ChannelCredentialsVersion(rotated.Credentials)
 		require.NotEqual(t, staleVersion, rotatedVersion)
 
 		// Submitting the stale snapshot with staleVersion fails instead of restoring sk-2.
@@ -477,6 +477,17 @@ func TestChannelService_UpdateChannel_ExpectedCredentialsVersionAndConcurrentDis
 		require.NoError(t, err)
 		require.Equal(t, []string{"sk-1", "sk-3"}, renamed.Credentials.APIKeys)
 		require.Equal(t, "primary", renamed.Credentials.NameOf("sk-1"))
+	})
+
+	t.Run("delete draft cannot remove the last usable key after a traffic-side disable", func(t *testing.T) {
+		svc, client, ctx := setupChannelNamesBizTest(t)
+		created, err := svc.CreateChannel(ctx, ent.CreateChannelInput{Type: channel.TypeOpenai, Name: "delete-race", Credentials: objects.ChannelCredentials{APIKeys: []string{"a", "b"}}, SupportedModels: []string{"model"}, DefaultTestModel: "model", BaseURL: lo.ToPtr("https://example.invalid/v1")})
+		require.NoError(t, err)
+		version := objects.ChannelCredentialsVersion(created.Credentials)
+		require.NoError(t, svc.DisableAPIKey(ctx, created.ID, "b", 401, "traffic"))
+		_, err = svc.UpdateChannel(WithExpectedChannelCredentialsVersion(ctx, version), created.ID, &ent.UpdateChannelInput{Credentials: &objects.ChannelCredentials{APIKeys: []string{"b"}}})
+		require.ErrorIs(t, err, ErrMustKeepOneEnabledAPIKey)
+		require.Equal(t, []string{"a", "b"}, reloadChannel(t, ctx, client, created.ID).Credentials.APIKeys)
 	})
 
 	t.Run("rapid credential updates on one channel never push updated_at into future or hide sibling reloads", func(t *testing.T) {
@@ -990,7 +1001,7 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 		DefaultTestModel: "gpt-4o",
 	})
 	require.NoError(t, err)
-	v0 := objects.ChannelCredentialsVersion(created.Credentials, created.DisabledAPIKeys)
+	v0 := objects.ChannelCredentialsVersion(created.Credentials)
 
 	rotated, err := svc.UpdateChannel(ctx, created.ID, &ent.UpdateChannelInput{
 		Credentials: &objects.ChannelCredentials{
@@ -998,7 +1009,7 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	v1 := objects.ChannelCredentialsVersion(rotated.Credentials, rotated.DisabledAPIKeys)
+	v1 := objects.ChannelCredentialsVersion(rotated.Credentials)
 	require.NotEqual(t, v0, v1)
 	// Rapid edits on MySQL must never push updated_at seconds into the future.
 	require.Less(t, time.Since(rotated.UpdatedAt).Abs(), 5*time.Second)
@@ -1019,12 +1030,12 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 		&ent.UpdateChannelInput{Name: lo.ToPtr("fresh-rename")},
 	)
 	require.NoError(t, err)
-	v2 := objects.ChannelCredentialsVersion(renamed.Credentials, renamed.DisabledAPIKeys)
+	v2 := objects.ChannelCredentialsVersion(renamed.Credentials)
 	require.Equal(t, v1, v2)
 
-	// DisableSelectedAPIKeys changes DisabledAPIKeys -> invalidates v2 immediately on same second.
+	// A runtime disable preserves the credential version and survives a rename.
 	require.NoError(t, svc.DisableSelectedAPIKeys(ctx, created.ID, []string{"sk-r4"}))
-	_, err = svc.UpdateChannel(
+	renamed, err = svc.UpdateChannel(
 		WithExpectedChannelCredentialsVersion(ctx, v2),
 		created.ID,
 		&ent.UpdateChannelInput{
@@ -1034,7 +1045,9 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 			},
 		},
 	)
-	require.ErrorIs(t, err, ErrChannelUpdatedConcurrently)
+	require.NoError(t, err)
+	require.Len(t, renamed.DisabledAPIKeys, 1)
+	require.Equal(t, "sk-r4", renamed.DisabledAPIKeys[0].Key)
 
 	// Concurrent DisableAPIKey + DisableSelectedAPIKeys serialize cleanly under MySQL row lock (FOR UPDATE).
 	ready := make(chan struct{})
@@ -1080,8 +1093,7 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 	require.Len(t, final.DisabledAPIKeys, 2)
 	require.Less(t, time.Since(final.UpdatedAt).Abs(), 5*time.Second)
 
-	// Commit a manual disable after quota reconciliation reads the channel but
-	// before it writes. Keep the persisted timestamp identical on both versions.
+	// Same-process quota reconciliation and manual key writes share the key lock.
 	quotaCh, err := svc.CreateChannel(ctx, ent.CreateChannelInput{
 		Type:    channel.TypeOpencodeGo,
 		Name:    "mysql-quota-vs-batch-ch",
@@ -1094,35 +1106,21 @@ func TestChannelService_MySQLSameSecondOptimisticLock(t *testing.T) {
 	})
 	require.NoError(t, err)
 	quotaSnap := reloadChannel(t, ctx, client, quotaCh.ID)
-	var injected atomic.Bool
-	client.Channel.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
-		return ent.QuerierFunc(func(queryCtx context.Context, query ent.Query) (ent.Value, error) {
-			value, err := next.Query(queryCtx, query)
-			if err != nil || !injected.CompareAndSwap(false, true) {
-				return value, err
-			}
-			err = svc.RunInTransaction(ctx, func(txCtx context.Context) error {
-				if err := svc.DisableSelectedAPIKeys(WithSerialChannelKeyTransaction(txCtx), quotaCh.ID, []string{"sk-mq1"}); err != nil {
-					return err
-				}
-				return ent.FromContext(txCtx).Channel.UpdateOneID(quotaCh.ID).SetUpdatedAt(quotaSnap.UpdatedAt).Exec(txCtx)
-			})
-			return value, err
-		})
-	}))
-	_, quotaErr := svc.ReconcileQuotaKeys(ctx, quotaSnap, []provider_quota.APIKeyQuota{
-		{Key: "sk-mq2", Data: provider_quota.QuotaData{Status: "exhausted"}},
-	})
-	require.True(t, injected.Load())
-	require.ErrorIs(t, quotaErr, errQuotaKeySnapshotStale)
-	afterQuota := reloadChannel(t, ctx, client, quotaCh.ID)
-	manualFound := false
-	for _, dk := range afterQuota.DisabledAPIKeys {
-		if dk.Key == "sk-mq1" && !dk.QuotaDisabled {
-			manualFound = true
-		}
+	accounts := []provider_quota.APIKeyQuota{{Key: "sk-mq2", Data: provider_quota.QuotaData{Status: "exhausted"}}}
+	readyQuota := make(chan struct{})
+	var quotaErr, disableErr error
+	wg.Go(func() { <-readyQuota; _, quotaErr = svc.ReconcileQuotaKeys(ctx, quotaSnap, accounts) })
+	wg.Go(func() { <-readyQuota; disableErr = svc.DisableSelectedAPIKeys(ctx, quotaCh.ID, []string{"sk-mq1"}) })
+	close(readyQuota)
+	wg.Wait()
+	require.NoError(t, disableErr)
+	if errors.Is(quotaErr, errQuotaKeySnapshotStale) {
+		_, quotaErr = svc.ReconcileQuotaKeys(ctx, reloadChannel(t, ctx, client, quotaCh.ID), accounts)
 	}
-	require.True(t, manualFound, "same-second ReconcileQuotaKeys must never overwrite committed DisableSelectedAPIKeys")
+	require.NoError(t, quotaErr)
+	afterQuota := reloadChannel(t, ctx, client, quotaCh.ID)
+	require.ElementsMatch(t, []string{"sk-mq3"}, afterQuota.Credentials.GetEnabledCredentialRefs(afterQuota.DisabledAPIKeys))
+
 }
 
 func TestChannelService_DisableAPIKey_LastKeyExhaustionInOuterTxReloadsCache(t *testing.T) {

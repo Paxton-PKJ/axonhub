@@ -123,7 +123,7 @@ func (r *channelResolver) CredentialsVersion(ctx context.Context, obj *ent.Chann
 		return nil, nil
 	}
 
-	return lo.ToPtr(objects.ChannelCredentialsVersion(obj.Credentials, obj.DisabledAPIKeys)), nil
+	return lo.ToPtr(objects.ChannelCredentialsVersion(obj.Credentials)), nil
 }
 
 // LiveLimiterStats is the resolver for the liveLimiterStats field.

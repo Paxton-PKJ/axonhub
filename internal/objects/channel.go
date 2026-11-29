@@ -528,15 +528,6 @@ type canonicalOAuthCredentialsVersion struct {
 	Scopes       []string `json:"scopes,omitempty"`
 }
 
-type canonicalDisabledAPIKeyVersion struct {
-	Key           string `json:"key"`
-	DisabledAt    string `json:"disabledAt"`
-	ErrorCode     int    `json:"errorCode"`
-	Reason        string `json:"reason,omitempty"`
-	ExpiresAt     string `json:"expiresAt,omitempty"`
-	QuotaDisabled bool   `json:"quotaDisabled,omitempty"`
-}
-
 type canonicalChannelCredentialsVersion struct {
 	APIKey                string                            `json:"apiKey,omitempty"`
 	OAuth                 *canonicalOAuthCredentialsVersion `json:"oauth,omitempty"`
@@ -547,7 +538,6 @@ type canonicalChannelCredentialsVersion struct {
 	ManagementAPIKey      string                            `json:"managementApiKey,omitempty"`
 	Azure                 *AzureCredential                  `json:"azure,omitempty"`
 	GCP                   *GCPCredential                    `json:"gcp,omitempty"`
-	DisabledKeys          []canonicalDisabledAPIKeyVersion  `json:"disabledKeys,omitempty"`
 }
 
 func nilIfEmptySlice[T any](items []T) []T {
@@ -560,8 +550,8 @@ func nilIfEmptySlice[T any](items []T) []T {
 }
 
 // ChannelCredentialsVersion returns a deterministic SHA-256 hex digest over the
-// channel's persisted credentials and disabled API keys for optimistic locking.
-func ChannelCredentialsVersion(creds ChannelCredentials, disabledKeys []DisabledAPIKey) string {
+// channel's persisted credentials. Runtime key disables do not replace credentials.
+func ChannelCredentialsVersion(creds ChannelCredentials) string {
 	var oauth *canonicalOAuthCredentialsVersion
 	if creds.OAuth != nil {
 		var expiresAt string
@@ -579,29 +569,6 @@ func ChannelCredentialsVersion(creds ChannelCredentials, disabledKeys []Disabled
 		}
 	}
 
-	var canonicalDisabled []canonicalDisabledAPIKeyVersion
-	if len(disabledKeys) > 0 {
-		canonicalDisabled = make([]canonicalDisabledAPIKeyVersion, len(disabledKeys))
-		for i, dk := range disabledKeys {
-			var disabledAt string
-			if !dk.DisabledAt.IsZero() {
-				disabledAt = dk.DisabledAt.UTC().Format(time.RFC3339Nano)
-			}
-			var expiresAt string
-			if dk.ExpiresAt != nil && !dk.ExpiresAt.IsZero() {
-				expiresAt = dk.ExpiresAt.UTC().Format(time.RFC3339Nano)
-			}
-			canonicalDisabled[i] = canonicalDisabledAPIKeyVersion{
-				Key:           dk.Key,
-				DisabledAt:    disabledAt,
-				ErrorCode:     dk.ErrorCode,
-				Reason:        dk.Reason,
-				ExpiresAt:     expiresAt,
-				QuotaDisabled: dk.QuotaDisabled,
-			}
-		}
-	}
-
 	payload := canonicalChannelCredentialsVersion{
 		APIKey:                creds.APIKey,
 		OAuth:                 oauth,
@@ -612,7 +579,6 @@ func ChannelCredentialsVersion(creds ChannelCredentials, disabledKeys []Disabled
 		ManagementAPIKey:      creds.ManagementAPIKey,
 		Azure:                 creds.Azure,
 		GCP:                   creds.GCP,
-		DisabledKeys:          canonicalDisabled,
 	}
 	encoded, _ := json.Marshal(payload)
 	sum := sha256.Sum256(encoded)

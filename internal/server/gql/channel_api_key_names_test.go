@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,6 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/schema"
 	"github.com/gin-gonic/gin"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/authz"
@@ -240,7 +240,7 @@ func TestChannelResolver_Credentials_APIKeyNamesAndScopes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, writeVer)
 	require.Len(t, *writeVer, 64)
-	require.Equal(t, objects.ChannelCredentialsVersion(ch.Credentials, ch.DisabledAPIKeys), *writeVer)
+	require.Equal(t, objects.ChannelCredentialsVersion(ch.Credentials), *writeVer)
 
 	oauthCreds, err := channelRes.Credentials(writeCtx, oauthCh)
 	require.NoError(t, err)
@@ -897,7 +897,7 @@ func TestChannelAPIKeyStateMutations_HTTPGraphQLAndDebugLogRedaction(t *testing.
 	require.Equal(t, redactedUpdateKey2, reloaded.DisabledAPIKeys[0].Key)
 
 	// 3b. Stale expectedCredentialsVersion rejects overwrite and returns CHANNEL_UPDATED_CONCURRENTLY; fresh expectedCredentialsVersion succeeds.
-	staleVersion := objects.ChannelCredentialsVersion(objects.ChannelCredentials{APIKeys: []string{"sk-stale"}}, nil)
+	staleVersion := objects.ChannelCredentialsVersion(objects.ChannelCredentials{APIKeys: []string{"sk-stale"}})
 	staleUpdateResp := post(
 		`mutation($id: ID!, $input: UpdateChannelInput!, $expectedCredentialsVersion: String) {
 			updateChannel(id: $id, input: $input, expectedCredentialsVersion: $expectedCredentialsVersion) { id credentialsVersion }
@@ -918,7 +918,7 @@ func TestChannelAPIKeyStateMutations_HTTPGraphQLAndDebugLogRedaction(t *testing.
 	afterStale := db.Channel.GetX(setupCtx, ch.ID)
 	require.Equal(t, []string{redactedUpdateKey1, redactedUpdateKey2}, afterStale.Credentials.APIKeys)
 
-	freshVersion := objects.ChannelCredentialsVersion(afterStale.Credentials, afterStale.DisabledAPIKeys)
+	freshVersion := objects.ChannelCredentialsVersion(afterStale.Credentials)
 	freshUpdateResp := post(
 		`mutation($id: ID!, $input: UpdateChannelInput!, $expectedCredentialsVersion: String) {
 			updateChannel(id: $id, input: $input, expectedCredentialsVersion: $expectedCredentialsVersion) {
@@ -1049,7 +1049,7 @@ func TestRequestCache_ClonesChannelForConcurrentPoliciesResolution(t *testing.T)
 }
 
 func TestGraphQL_CombinedDisableSelectedAndSingleAPIKeyMutation(t *testing.T) {
-	dsn := "file:" + filepath.Join(t.TempDir(), "combined_disable.db") + "?_fk=1&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	dsn := "file:" + filepath.Join(t.TempDir(), "combined_disable.db") + "?cache=shared&_fk=1&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
 	db := enttest.NewEntClient(t, "sqlite3", dsn)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
@@ -1124,12 +1124,12 @@ func TestGraphQL_CombinedDisableSelectedAndSingleAPIKeyMutation(t *testing.T) {
 		c: disableChannelAPIKey(channelID: $id, key: "sk-comb-3")
 	}`, map[string]any{"id": chGUID})
 
-	// Hold the first request at its batch write until the second real GraphQL
-	// request is waiting for the same single-connection pool.
+	// Hold the batch write while a second mutation starts against the same one-connection pool.
+	var pauseOnce atomic.Bool
 	atWrite, resume := make(chan struct{}), make(chan struct{})
 	db.Channel.Use(func(next ent.Mutator) ent.Mutator {
 		return ent.MutateFunc(func(writeCtx context.Context, m ent.Mutation) (ent.Value, error) {
-			if m.Op() == ent.OpUpdate {
+			if m.Op() == ent.OpUpdate && pauseOnce.CompareAndSwap(false, true) {
 				close(atWrite)
 				select {
 				case <-resume:
@@ -1140,7 +1140,6 @@ func TestGraphQL_CombinedDisableSelectedAndSingleAPIKeyMutation(t *testing.T) {
 			return next.Mutate(writeCtx, m)
 		})
 	})
-	pool := db.Driver().(*entsql.Driver).DB()
 	var combinedResp, singleResp *httptest.ResponseRecorder
 	var wg sync.WaitGroup
 	wg.Go(func() { combinedResp = post(combined) })
@@ -1149,9 +1148,9 @@ func TestGraphQL_CombinedDisableSelectedAndSingleAPIKeyMutation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("combined mutation did not reach the batch write")
 	}
-	before := pool.Stats().WaitCount
-	wg.Go(func() { singleResp = post(single) })
-	assert.Eventually(t, func() bool { return pool.Stats().WaitCount > before }, 5*time.Second, time.Millisecond)
+	secondStarted := make(chan struct{})
+	wg.Go(func() { close(secondStarted); singleResp = post(single) })
+	<-secondStarted
 	close(resume)
 	wg.Wait()
 	for _, response := range []*httptest.ResponseRecorder{combinedResp, singleResp} {
@@ -1177,4 +1176,47 @@ func TestGraphQL_CombinedDisableSelectedAndSingleAPIKeyMutation(t *testing.T) {
 	require.True(t, disabledSet["sk-comb-1"])
 	require.True(t, disabledSet["sk-comb-2"])
 	require.True(t, disabledSet["sk-comb-3"])
+	// Exercise both admin paths against actual traffic-side DisableAPIKey calls on
+	// the default shared-cache DSN with independent connections to the same file.
+	db.Driver().(*entsql.Driver).DB().SetMaxOpenConns(8)
+	for _, mutation := range []string{
+		`mutation($id: ID!, $k: String!) { disableSelectedChannelAPIKeys(channelID:$id, keys:[$k]) }`,
+		`mutation($id: ID!, $k: String!, $v: String!) { updateChannel(id:$id,input:{},apiKeyStateChanges:{disableKeys:[$k]},expectedCredentialsVersion:$v){id} }`,
+	} {
+		keys := make([]string, 25)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("fixture-%d", i)
+		}
+		target, err := db.Channel.Create().SetName(fmt.Sprintf("shared-cache-%d", len(mutation))).SetType(channel.TypeOpenai).SetBaseURL("https://example.invalid/v1").SetCredentials(objects.ChannelCredentials{APIKeys: keys}).SetSupportedModels([]string{"model"}).SetDefaultTestModel("model").Save(setupCtx)
+		require.NoError(t, err)
+		guid := fmt.Sprintf("gid://axonhub/%s/%d", ent.TypeChannel, target.ID)
+		ready := make(chan struct{})
+		var failures [4]error
+		for worker := range failures {
+			wg.Go(func() {
+				<-ready
+				for _, key := range keys[worker*6 : worker*6+6] {
+					if worker == 0 {
+						vars := map[string]any{"id": guid, "k": key, "v": objects.ChannelCredentialsVersion(target.Credentials)}
+						response := post(requestBody(mutation, vars))
+						if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `"errors"`) {
+							failures[worker] = fmt.Errorf("mutation failed: %s", response.Body.String())
+							return
+						}
+					} else if err := chSvc.DisableAPIKey(setupCtx, target.ID, key, 401, "traffic"); err != nil {
+						failures[worker] = err
+						return
+					}
+				}
+			})
+		}
+		close(ready)
+		wg.Wait()
+		for _, err := range failures {
+			require.NoError(t, err)
+		}
+		persisted := db.Channel.GetX(setupCtx, target.ID)
+		require.Equal(t, keys[24:], persisted.Credentials.GetEnabledCredentialRefs(persisted.DisabledAPIKeys))
+	}
+
 }

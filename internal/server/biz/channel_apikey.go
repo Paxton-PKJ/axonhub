@@ -52,9 +52,14 @@ func (svc *ChannelService) GetChannelForCredentialTest(ctx context.Context, chan
 
 type serialChannelKeyTransactionKey struct{}
 
-// WithSerialChannelKeyTransaction marks a transaction whose caller already
-// serializes operations on its client. Other transactions still use row locks
-// or SQLite conditional writes to arbitrate changes to the same channel.
+// LockAPIKeyOperations serializes a caller-owned credential transaction from
+// before connection acquisition through commit or rollback.
+func (svc *ChannelService) LockAPIKeyOperations() func() {
+	svc.apiKeyOpsLock.Lock()
+	return svc.apiKeyOpsLock.Unlock
+}
+
+// WithSerialChannelKeyTransaction marks the transaction covered by the caller's key lock.
 func WithSerialChannelKeyTransaction(ctx context.Context) context.Context {
 	return context.WithValue(ctx, serialChannelKeyTransactionKey{}, ent.TxFromContext(ctx))
 }
@@ -863,12 +868,13 @@ func (svc *ChannelService) DisableSelectedAPIKeys(ctx context.Context, channelID
 		return nil
 	}
 
-	// Independent transactions compete in the database. For an externally
-	// shared client, avoid racing another operation on that same transaction,
-	// but never wait for a process lock while holding a database connection.
-	if ent.TxFromContext(ctx) != nil && !inSerialChannelKeyTransaction(ctx) {
-		if !svc.apiKeyOpsLock.TryLock() {
-			return ErrChannelUpdatedConcurrently
+	if !inSerialChannelKeyTransaction(ctx) {
+		if ent.TxFromContext(ctx) != nil {
+			if !svc.apiKeyOpsLock.TryLock() {
+				return ErrChannelUpdatedConcurrently
+			}
+		} else {
+			svc.apiKeyOpsLock.Lock()
 		}
 		defer svc.apiKeyOpsLock.Unlock()
 	}

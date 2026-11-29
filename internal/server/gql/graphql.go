@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"entgo.io/contrib/entgql"
 	"entgo.io/ent/privacy"
@@ -139,16 +140,17 @@ func NewGraphqlHandlers(deps Dependencies) *GraphqlHandler {
 	gqlSrv.AroundOperations(apiKeyReadOnly)
 	gqlSrv.AroundOperations(withRequestCache)
 	gqlSrv.AroundResponses(endpointProtocolErrorStatus)
-	gqlSrv.Use(graphqlTransactions(deps.Ent))
+	transactions := operationTransactions{entgql.Transactioner{TxOpener: deps.Ent}, deps.ChannelService}
+	gqlSrv.Use(transactions)
 	gqlSrv.SetErrorPresenter(presentGraphqlError)
 
 	if deps.PluginManager != nil {
-		deps.PluginManager.SetGraphQLExecutor(newTaskGraphQLExecutor(schema, deps.Ent))
+		deps.PluginManager.SetGraphQLExecutor(newTaskGraphQLExecutor(schema, transactions))
 	}
 
 	return &GraphqlHandler{
 		Graphql:       withEndpointHTTPStatus(gqlSrv),
-		PluginGraphql: newPluginGraphqlHandler(schema, deps.Ent, deps.PluginManager),
+		PluginGraphql: newPluginGraphqlHandler(schema, transactions, deps.PluginManager),
 		PluginFetch:   newPluginFetchHandler(deps.PluginManager),
 		executable:    schema,
 	}
@@ -193,10 +195,9 @@ func newSchemaFromDeps(deps Dependencies) graphql.ExecutableSchema {
 
 // entgql's field skipper inspects only direct selections. Both transaction hooks
 // must use the same active root fields, including fragments and variable directives.
-type operationTransactions struct{ entgql.Transactioner }
-
-func graphqlTransactions(db *ent.Client) operationTransactions {
-	return operationTransactions{entgql.Transactioner{TxOpener: db}}
+type operationTransactions struct {
+	entgql.Transactioner
+	channels *biz.ChannelService
 }
 
 func skipGraphqlTransaction(oc *graphql.OperationContext) bool {
@@ -233,19 +234,25 @@ func (t operationTransactions) InterceptResponse(ctx context.Context, next graph
 	}
 	for _, field := range graphql.CollectFields(oc, oc.Operation.SelectionSet, []string{"Mutation"}) {
 		switch field.Name {
-		case "disableSelectedChannelAPIKeys":
-		case "updateChannel":
-			args := field.ArgumentMap(oc.Variables)
-			if args["apiKeyStateChanges"] == nil && args["expectedCredentialsVersion"] == nil {
-				continue
-			}
+		case "disableSelectedChannelAPIKeys", "disableChannelAPIKey", "enableChannelAPIKey", "enableAllChannelAPIKeys", "enableSelectedChannelAPIKeys", "deleteDisabledChannelAPIKeys", "updateChannel":
 		default:
 			continue
 		}
-		// Transactioner serializes resolvers sharing this transaction. Key writes
-		// use the database's concurrency guard without waiting on a Go mutex.
+		// Take the same lock as traffic-side disables before reserving a connection.
+		// A mutation can contain multiple fields, all sharing this transaction.
+		unlock := sync.OnceFunc(t.channels.LockAPIKeyOperations())
+		defer unlock()
 		return t.Transactioner.InterceptResponse(ctx, func(txCtx context.Context) *graphql.Response {
-			return next(biz.WithSerialChannelKeyTransaction(txCtx))
+			response := next(biz.WithSerialChannelKeyTransaction(txCtx))
+			// Ent runs the last registered hook nearest the actual commit. Release
+			// before earlier after-commit callbacks can reenter quota reconciliation.
+			ent.TxFromContext(txCtx).OnCommit(func(next ent.Committer) ent.Committer {
+				return ent.CommitFunc(func(ctx context.Context, tx *ent.Tx) error {
+					defer unlock()
+					return next.Commit(ctx, tx)
+				})
+			})
+			return response
 		})
 	}
 	return t.Transactioner.InterceptResponse(ctx, next)
@@ -294,12 +301,12 @@ func rejectPluginGraphqlOperation(ctx context.Context, next graphql.OperationHan
 	return next(ctx)
 }
 
-func newPluginGraphqlHandler(schema graphql.ExecutableSchema, client *ent.Client, manager *plugin.Manager) http.Handler {
+func newPluginGraphqlHandler(schema graphql.ExecutableSchema, transactions operationTransactions, manager *plugin.Manager) http.Handler {
 	srv := handler.New(schema)
 	srv.AddTransport(transport.POST{})
 	srv.SetQueryCache(lru.New[*ast.QueryDocument](1024))
 	srv.AroundResponses(endpointProtocolErrorStatus)
-	configurePluginGraphQL(srv, client)
+	configurePluginGraphQL(srv, transactions)
 	return &pluginGraphqlHTTPHandler{
 		handler: withEndpointHTTPStatus(srv),
 		manager: manager,
@@ -310,13 +317,13 @@ func configurePluginGraphQL(srv interface {
 	Use(graphql.HandlerExtension)
 	AroundOperations(graphql.OperationMiddleware)
 	SetErrorPresenter(graphql.ErrorPresenterFunc)
-}, client *ent.Client,
+}, transactions operationTransactions,
 ) {
 	srv.Use(extension.FixedComplexityLimit(pluginGraphqlComplexityLimit))
 	srv.Use(&loggingTracer{})
 	srv.AroundOperations(rejectPluginGraphqlOperation)
 	srv.AroundOperations(withRequestCache)
-	srv.Use(graphqlTransactions(client))
+	srv.Use(transactions)
 	srv.SetErrorPresenter(presentGraphqlError)
 }
 

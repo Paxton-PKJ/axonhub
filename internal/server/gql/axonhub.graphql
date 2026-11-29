@@ -971,7 +971,7 @@ extend type Channel {
   disabledAPIKeys: [DisabledAPIKey!] @goField(forceResolver: true)
 
   """
-  Opaque hash of the channel's credentials and disabled API key state for
+  Opaque hash of the channel's stored credentials for
   optimistic locking on credential writes. Null if user cannot access credentials.
   """
   credentialsVersion: String @goField(forceResolver: true)

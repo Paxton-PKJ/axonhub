@@ -2077,9 +2077,13 @@ export function ChannelsActionDialog({
           values.credentials?.vertexServiceAccounts &&
           values.credentials.vertexServiceAccounts.some((account) => account.jsonData.trim() !== '');
 
-        // A catalog preview can refresh the saved credentials while the form is open.
+        const savedAuthMode = getSavedAuthMode(sessionSnapshot);
+        const credentialsChanged =
+          Boolean(dirtyFields.credentials) || apiKeyNamesDirty || pendingDeleteKeys.size > 0 ||
+          finalChannelType !== sessionSnapshot?.type || (savedAuthMode !== undefined && savedAuthMode !== authMode);
+        // A prefilled credential is only a snapshot. Ordinary edits must not write it back.
         if (
-          keepSavedClaudeOAuth ||
+          !credentialsChanged || keepSavedClaudeOAuth ||
           (!hasApiKey && !hasApiKeys && !hasManagementApiKey && !hasGcpCredentials && !hasVertexApiKeys && !hasVertexServiceAccounts)
         ) {
           delete updateInput.credentials;
