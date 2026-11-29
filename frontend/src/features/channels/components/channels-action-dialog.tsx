@@ -1275,10 +1275,10 @@ export function ChannelsActionDialog({
   const serverDisabledMap = useMemo(() => new Map(activeDisabledKeys.map((dk) => [dk.key, dk])), [activeDisabledKeys]);
   const disabledKeySet = useMemo(() => new Set(activeDisabledKeys.map((dk) => dk.key)), [activeDisabledKeys]);
 
-  // Keys that exist in the initialized edit session snapshot (used to distinguish saved keys vs unsaved drafts)
+  // A duplicate inherits credential values, but none are saved on the new channel yet.
   const savedAPIKeySet = useMemo(
-    () => new Set(((sessionSnapshot ?? currentRow)?.credentials?.apiKeys || []).filter((k) => k.trim().length > 0)),
-    [sessionSnapshot, currentRow]
+    () => new Set(isEdit ? (sessionSnapshot?.credentials?.apiKeys ?? []).filter((k) => k.trim().length > 0) : []),
+    [isEdit, sessionSnapshot]
   );
 
   const sidebarSummary = useMemo(
@@ -2527,16 +2527,6 @@ export function ChannelsActionDialog({
       setPendingDeleteKeys((prev) => {
         const next = new Set(prev);
         deleteSet.forEach((key) => next.add(key));
-        return next;
-      });
-      setPendingEnableKeys((prev) => {
-        const next = new Set(prev);
-        deleteSet.forEach((key) => next.delete(key));
-        return next;
-      });
-      setPendingDisableKeys((prev) => {
-        const next = new Set(prev);
-        deleteSet.forEach((key) => next.delete(key));
         return next;
       });
       setSelectedApiKeys((prev) => {

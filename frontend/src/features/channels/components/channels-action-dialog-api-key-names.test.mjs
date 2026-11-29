@@ -794,6 +794,12 @@ test('ChannelsActionDialog initializes once per open session from latest snapsho
   assert.equal(disableButtons.length, 2);
   disableButtons[0].props.onClick(); // stage pendingDisableKeys = {'sk-v1-1111'}
   tree = renderDialog();
+  const deleteButton = collect(tree).find((n) => n.props?.['aria-label'] === 'channels.dialogs.fields.apiKey.delete');
+  deleteButton.props.onClick();
+  const undoButton = collect(renderDialog()).find(
+    (n) => n.type === 'Button' && n.props.children?.includes?.('channels.dialogs.fields.apiKey.undo')
+  );
+  undoButton.props.onClick();
 
   const rowV2 = {
     ...currentProps.currentRow,
@@ -813,6 +819,14 @@ test('ChannelsActionDialog initializes once per open session from latest snapsho
   assert.equal(updateCalls[0].expectedCredentialsVersion, 'ver-1');
   assert.deepEqual(updateCalls[0].input.credentials.apiKeys, ['sk-v1-1111', 'sk-v1-2222']);
   assert.deepEqual(updateCalls[0].apiKeyStateChanges, { disableKeys: ['sk-v1-1111'] });
+
+  // Duplicating the same source carries names and keys but has no persisted credentials to toggle.
+  const source = { ...rowV1, credentials: { ...rowV1.credentials, apiKeyNames: [{ key: 'sk-v1-1111', name: 'primary' }] } };
+  currentProps = { open: true, onOpenChange() {}, duplicateFromRow: source };
+  const duplicate = collect(renderDialog());
+  assert.deepEqual(formValues.credentials.apiKeyNames, source.credentials.apiKeyNames);
+  assert.equal(duplicate.filter((n) => n.props?.children === 'channels.dialogs.fields.apiKey.unsaved').length, 2);
+  assert.equal(duplicate.some((n) => ['channels.dialogs.fields.apiKey.disable', 'channels.dialogs.fields.apiKey.enable'].includes(n.props?.['aria-label'])), false);
 
   effectSlots.forEach((slot) => slot?.cleanup?.());
 });
