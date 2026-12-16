@@ -469,3 +469,36 @@ func TestSelectCandidates_IndependentMode_StickyOutsideProfileIgnored(t *testing
 		require.True(t, result[0].TraceSticky)
 	})
 }
+
+func TestRealtimeIndependentChannelWeights(t *testing.T) {
+	ch1 := profileWeightsCandidate(1, 10)
+	ch1.Channel.Tags = []string{"other"}
+	ch2 := profileWeightsCandidate(2, 90)
+	ch2.Channel.Tags = []string{"allowed"}
+	ch3 := profileWeightsCandidate(3, 50)
+	ch3.Channel.Tags = []string{"allowed"}
+
+	key := independentWeightsAPIKey(
+		[]objects.ProfileChannelWeight{
+			{ChannelID: 1, Weight: 80},
+			{ChannelID: 3, Weight: 20},
+		},
+		[]int{2},
+		[]string{"allowed"},
+		nil,
+	)
+
+	svc := &RealtimeService{
+		Selector: &staticChannelSelector{candidates: []*ChannelModelsCandidate{ch1, ch2, ch3}},
+	}
+
+	candidates, _, err := svc.selectCandidates(context.Background(), key, "gpt-realtime", nil)
+	require.NoError(t, err)
+	require.Equal(t, []int{1, 3}, profileWeightsIDs(candidates))
+	require.Equal(t, 80, candidates[0].Channel.OrderingWeight)
+	require.Equal(t, 20, candidates[1].Channel.OrderingWeight)
+
+	require.True(t, realtimeProfilesAllowChannel(key, ch1.Channel))
+	require.False(t, realtimeProfilesAllowChannel(key, ch2.Channel))
+	require.True(t, realtimeProfilesAllowChannel(key, ch3.Channel))
+}

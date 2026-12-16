@@ -386,11 +386,15 @@ func (s *RealtimeService) selectCandidates(ctx context.Context, key *ent.APIKey,
 		}
 	}
 	if profile != nil {
-		if len(profile.ChannelIDs) > 0 {
-			selector = WithSelectedChannelsSelector(selector, profile.ChannelIDs)
-		}
-		if len(profile.ChannelTags) > 0 {
-			selector = WithChannelTagsFilterSelector(selector, profile.ChannelTags, profile.ChannelTagsMatchMode)
+		if profile.UsesIndependentChannelWeights() {
+			selector = WithProfileChannelWeightsSelector(selector, profile.ChannelWeightMap())
+		} else {
+			if len(profile.ChannelIDs) > 0 {
+				selector = WithSelectedChannelsSelector(selector, profile.ChannelIDs)
+			}
+			if len(profile.ChannelTags) > 0 {
+				selector = WithChannelTagsFilterSelector(selector, profile.ChannelTags, profile.ChannelTagsMatchMode)
+			}
 		}
 	}
 	selector = WithStreamPolicySelector(selector)
@@ -702,11 +706,17 @@ func (c *RealtimeConversation) Check(ctx context.Context) error {
 
 func realtimeProfilesAllowChannel(key *ent.APIKey, ch *biz.Channel) bool {
 	if p := key.GetActiveProfile(); p != nil {
-		if len(p.ChannelIDs) > 0 && !slices.Contains(p.ChannelIDs, ch.ID) {
-			return false
-		}
-		if !p.MatchChannelTags(ch.Tags) {
-			return false
+		if p.UsesIndependentChannelWeights() {
+			if _, ok := p.ChannelWeightMap()[ch.ID]; !ok {
+				return false
+			}
+		} else {
+			if len(p.ChannelIDs) > 0 && !slices.Contains(p.ChannelIDs, ch.ID) {
+				return false
+			}
+			if !p.MatchChannelTags(ch.Tags) {
+				return false
+			}
 		}
 	}
 	if key.Edges.Project != nil {
